@@ -105,7 +105,11 @@ impl Filter {
                 b.fill(-(h as f64).ln())
             } else {
                 b.fill(f64::NEG_INFINITY);
-                let p = &tr[(t - 1) * k * k..];
+                let p = if tr.len() == k * k {
+                    tr
+                } else {
+                    &tr[(t - 1) * k * k..]
+                };
                 for (i, &v) in a[a.len() - h..].iter().enumerate() {
                     let off = i * k % h;
                     for j in 0..k {
@@ -149,7 +153,13 @@ impl Filter {
                 for j in 0..k {
                     let next = i * k % h + j;
                     let index = (t - 1) * k * k + i % k * k + j;
-                    let b = tr[index] + e[t * h + next] + self.beta[next] - self.scale[t];
+                    let b = tr[if tr.len() == k * k {
+                        index % (k * k)
+                    } else {
+                        index
+                    }] + e[t * h + next]
+                        + self.beta[next]
+                        - self.scale[t];
                     z = add(z, b);
                     self.out.pairs[index] += (self.alpha[(t - 1) * h + i] + b).exp()
                 }
@@ -174,6 +184,9 @@ pub fn infer(k: usize, log_emissions: &[f64], transition: &[f64]) -> Result<Infe
     }
     let n = log_emissions.len() / k;
     let block = k.checked_mul(k).ok_or("too many regimes")?;
+    if block > 20_000_000 / n {
+        return Err("state workspace too large");
+    }
     if !(transition.len() == block || transition.len() == (n - 1) * block)
         || transition.chunks_exact(k).any(|r| {
             r.iter().any(|a| !a.is_finite() || *a < 0.)
@@ -182,12 +195,7 @@ pub fn infer(k: usize, log_emissions: &[f64], transition: &[f64]) -> Result<Infe
     {
         return Err("invalid transition matrix");
     }
-    let tr: Vec<_> = transition
-        .iter()
-        .cycle()
-        .take((n - 1) * block)
-        .map(|a| a.ln())
-        .collect();
+    let tr: Vec<_> = transition.iter().map(|a| a.ln()).collect();
     let mut f = Filter::new(n, k, k);
     if !f.run(k, k, log_emissions, &tr, true).is_finite() {
         return Err("impossible observation");
@@ -424,7 +432,14 @@ impl Data<'_> {
         ];
         let mut f = Filter::new(n, k, h);
         let mut e = vec![0.; n * h];
-        let mut tr = vec![0.; (n - 1) * k * k];
+        let mut tr = vec![
+            0.;
+            if self.tv.is_some() {
+                (n - 1) * k * k
+            } else {
+                k * k
+            }
+        ];
         let mut work = vec![0.; 2 * d];
         let mut u = vec![0.; k * self.r];
         let stay = if id == 0 {
@@ -563,9 +578,7 @@ impl Data<'_> {
         })
     }
 }
-/// Parallel deterministic starts with generalized EM and joint likelihood polishing.
-/// TVTP rows correspond to transitions into the second and subsequent modeled observations.
-pub fn fit(y: &[f64], model: Model, tv: Option<Tvtp<'_>>, o: Options) -> Result<Fit> {
+fn prepare<'a>(y: &'a [f64], model: Model, tv: Option<Tvtp<'a>>, o: Options) -> Result<Data<'a>> {
     let k = o.regimes;
     if !valid(y)
         || !(2..=64).contains(&k)
@@ -601,10 +614,17 @@ pub fn fit(y: &[f64], model: Model, tv: Option<Tvtp<'_>>, o: Options) -> Result<
         if k != 2 || !valid(t.x) || t.x.len() % (n - 1) != 0 {
             return Err("TVTP needs two regimes and T-1 finite design rows");
         }
-        t.x.len() / (n - 1)
+        let r = t.x.len() / (n - 1);
+        if r >= n - 1 || r > 4096 || crate::regression::Basis::new(t.x, n - 1)?.u.ncols() != r {
+            return Err("unidentified TVTP design");
+        }
+        r
     } else {
         k - 1
     };
+    if d > 128 {
+        return Err("too many VAR dimensions");
+    }
     let b = match model {
         Model::Var { .. } => p * d + d * (d + 1) / 2,
         Model::Garch => 3,
@@ -622,7 +642,10 @@ pub fn fit(y: &[f64], model: Model, tv: Option<Tvtp<'_>>, o: Options) -> Result<
             }
         }
     }
-    let data = &Data {
+    if !x.is_empty() && crate::regression::Basis::new(&x, n)?.u.ncols() != p {
+        return Err("unidentified VAR lags");
+    }
+    Ok(Data {
         y,
         model,
         tv,
@@ -635,7 +658,12 @@ pub fn fit(y: &[f64], model: Model, tv: Option<Tvtp<'_>>, o: Options) -> Result<
         b,
         floor: o.variance_floor,
         x,
-    };
+    })
+}
+/// Parallel deterministic starts with generalized EM and joint likelihood polishing.
+/// TVTP rows correspond to transitions into the second and subsequent modeled observations.
+pub fn fit(y: &[f64], model: Model, tv: Option<Tvtp<'_>>, o: Options) -> Result<Fit> {
+    let data = &prepare(y, model, tv, o)?;
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(o.starts);
@@ -716,4 +744,305 @@ pub fn filter_grid(
         occupancy[start..end].copy_from_slice(&mass[..width]);
     }
     Ok(())
+}
+
+impl Fit {
+    /// Conditional information criteria and expected state occupancies.
+    pub fn diagnostics(&self) -> Diagnostics {
+        let mut occupancy = vec![0.; self.regimes];
+        for row in self.inference.smoothed.chunks_exact(self.regimes) {
+            for (a, b) in occupancy.iter_mut().zip(row) {
+                *a += b
+            }
+        }
+        let n = self.inference.smoothed.len() / self.regimes;
+        let parameters = self.parameters.len() + self.transition.len();
+        let dev = -2. * self.inference.log_likelihood;
+        Diagnostics {
+            n,
+            parameters,
+            aic: dev + 2. * parameters as f64,
+            bic: dev + (n as f64).ln() * parameters as f64,
+            occupancy,
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Diagnostics {
+    pub n: usize,
+    pub parameters: usize,
+    pub aic: f64,
+    pub bic: f64,
+    pub occupancy: Vec<f64>,
+}
+
+/// Evaluate parallel GARCH paths at a common long-run variance target.
+/// Each lane returns the next variance and sum of in-sample variances.
+/// Squared innovations are shared by all paths, as in the MS-GARCH E-step.
+pub fn variance_grid(
+    squares: &[f64],
+    target: f64,
+    alpha: &[f64],
+    beta: &[f64],
+    forecast: &mut [f64],
+    cumulative: &mut [f64],
+) -> Result<()> {
+    let n = alpha.len();
+    if n == 0
+        || beta.len() != n
+        || forecast.len() != n
+        || cumulative.len() != n
+        || !target.is_finite()
+        || target <= 0.
+        || !valid(squares)
+        || squares.iter().any(|v| *v < 0.)
+        || alpha
+            .iter()
+            .zip(beta)
+            .any(|(&a, &b)| !(a >= 0. && b >= 0. && a + b < 1.))
+    {
+        return Err("invalid variance grid");
+    }
+    const LANES: usize = 32;
+    for start in (0..n).step_by(LANES) {
+        let end = (start + LANES).min(n);
+        let width = end - start;
+        let mut a = [0.; LANES];
+        let mut b = [0.; LANES];
+        a[..width].copy_from_slice(&alpha[start..end]);
+        b[..width].copy_from_slice(&beta[start..end]);
+        let mut omega = [0.; LANES];
+        for i in 0..LANES {
+            omega[i] = (1. - a[i] - b[i]) * target
+        }
+        let mut h = [target; LANES];
+        let mut mass = [0.; LANES];
+        // Amortize loads of coefficients and stores of path state over four dates.
+        let (batches, tail) = squares.as_chunks::<4>();
+        for batch in batches {
+            for i in 0..LANES {
+                for &square in batch {
+                    mass[i] += h[i];
+                    h[i] = omega[i] + a[i] * square + b[i] * h[i];
+                }
+            }
+        }
+        for &square in tail {
+            for i in 0..LANES {
+                mass[i] += h[i];
+                h[i] = omega[i] + a[i] * square + b[i] * h[i];
+            }
+        }
+        forecast[start..end].copy_from_slice(&h[..width]);
+        cumulative[start..end].copy_from_slice(&mass[..width]);
+    }
+    if !valid(forecast) || !valid(cumulative) {
+        return Err("variance overflow");
+    }
+    Ok(())
+}
+
+/// Predictive moments including both innovation and regime uncertainty.
+#[derive(Debug)]
+pub struct Forecast {
+    pub probabilities: Vec<f64>,
+    pub mean: Vec<f64>,
+    pub covariance: Vec<f64>,
+}
+
+impl Fit {
+    fn evaluation<'a>(&self, y: &'a [f64], design: &'a [f64]) -> Result<Data<'a>> {
+        if self.link.is_none() && !design.is_empty() {
+            return Err("unexpected transition covariates");
+        }
+        let tv = self.link.map(|link| Tvtp { x: design, link });
+        let data = prepare(
+            y,
+            self.model,
+            tv,
+            Options {
+                regimes: self.regimes,
+                variance_floor: self.variance_floor,
+                ..Options::default()
+            },
+        )?;
+        let extra = match self.model {
+            Model::Hamilton { lags } => lags,
+            Model::Garch => 1,
+            _ => 0,
+        };
+        if self.parameters.len() != data.b * data.k + extra
+            || self.transition.len() != data.r * data.k
+            || !valid(&self.parameters)
+            || !valid(&self.transition)
+        {
+            return Err("invalid fitted parameters");
+        }
+        Ok(data)
+    }
+    /// Inverse outer product of conditional prediction scores. Supply the estimation
+    /// sample and TVTP matrix. Order is raw emission parameters then transition logits.
+    pub fn opg_se(&self, y: &[f64], design: &[f64]) -> Result<Vec<f64>> {
+        let data = self.evaluation(y, design)?;
+        let (k, h, n) = (data.k, data.h, data.n);
+        let cut = self.parameters.len();
+        let mut z = self.parameters.clone();
+        z.extend_from_slice(&self.transition);
+        let p = z.len();
+        if p >= n || p > 20_000_000 / n {
+            return Err("insufficient observations or score workspace too large");
+        }
+        let mut f = Filter::new(n, k, h);
+        let mut e = vec![0.; n * h];
+        let mut tr = vec![
+            0.;
+            if data.tv.is_some() {
+                (n - 1) * k * k
+            } else {
+                k * k
+            }
+        ];
+        let mut work = vec![0.; 2 * data.d];
+        let mut scores = vec![0.; n * p];
+        for j in 0..p {
+            let base = z[j];
+            let step = f64::EPSILON.cbrt() * (1. + base.abs());
+            for sign in [1., -1.] {
+                z[j] = base + sign * step;
+                data.transitions(&z[cut..], &mut tr);
+                data.emissions(&z[..cut], &mut e, &mut work);
+                if !f.run(k, h, &e, &tr, false).is_finite() {
+                    return Err("nonfinite likelihood perturbation");
+                }
+                for (row, &s) in scores.chunks_exact_mut(p).zip(&f.scale) {
+                    row[j] += sign * s
+                }
+            }
+            z[j] = base;
+            for row in scores.chunks_exact_mut(p) {
+                row[j] /= 2. * step
+            }
+        }
+        let basis = crate::regression::Basis::new(&scores, n)?;
+        if basis.u.ncols() != p {
+            return Err("singular score information");
+        }
+        let se: Vec<_> = basis.map.row_iter().map(|r| r.norm()).collect();
+        if !valid(&se) {
+            return Err("nonfinite standard errors");
+        }
+        Ok(se)
+    }
+
+    /// Refilter the supplied history and integrate over all next states.
+    /// TVTP takes the historical design and one future scenario row separately.
+    pub fn forecast(&self, y: &[f64], design: &[f64], next: &[f64]) -> Result<Forecast> {
+        let data = self.evaluation(y, design)?;
+        let (k, h, n, d) = (data.k, data.h, data.n, data.d);
+        let transition = self.transition_matrix(next)?;
+        let z = &self.parameters;
+        let mut f = Filter::new(n, k, h);
+        let mut e = vec![0.; n * h];
+        let mut tr = vec![
+            0.;
+            if data.tv.is_some() {
+                (n - 1) * k * k
+            } else {
+                k * k
+            }
+        ];
+        data.transitions(&self.transition, &mut tr);
+        data.emissions(z, &mut e, &mut vec![0.; 2 * d]);
+        if !f.run(k, h, &e, &tr, false).is_finite() {
+            return Err("invalid history likelihood");
+        }
+        let mut weights = vec![0.; h];
+        for (i, a) in f.alpha[(n - 1) * h..].iter().enumerate() {
+            let mass = a.exp();
+            for j in 0..k {
+                weights[i * k % h + j] += mass * transition[i % k * k + j]
+            }
+        }
+        let mut probabilities = vec![0.; k];
+        let mut means = vec![0.; h * d];
+        let mut covariance = vec![0.; d * d];
+        for (i, &weight) in weights.iter().enumerate() {
+            let j = i % k;
+            probabilities[j] += weight;
+            match self.model {
+                Model::Hamilton { lags } => {
+                    let mut state = i;
+                    let mut mu = z[j];
+                    for lag in 0..lags {
+                        state /= k;
+                        mu += z[k + lag] * (y[y.len() - 1 - lag] - z[state % k]);
+                    }
+                    means[i] = mu;
+                    covariance[0] += weight * (self.variance_floor + z[k + lags + j].exp());
+                }
+                Model::Garch => {
+                    let (w, a, b) = garch_coefficients(
+                        z[1 + j * 3..][..3].try_into().unwrap(),
+                        self.variance_floor,
+                    );
+                    let mut variance = w / (1. - a - b);
+                    for v in y {
+                        variance = w + a * (v - z[0]).powi(2) + b * variance
+                    }
+                    means[i] = z[0];
+                    covariance[0] += weight * variance;
+                }
+                Model::Var { lags, .. } => {
+                    let block = &z[j * data.b..];
+                    let l = &block[d * data.p..];
+                    let lower = |r: usize, c: usize| {
+                        let a = l[r * (r + 1) / 2 + c];
+                        if r == c {
+                            self.variance_floor.sqrt() + a.exp()
+                        } else {
+                            a
+                        }
+                    };
+                    for r in 0..d {
+                        let coeff = &block[r * data.p..];
+                        let mut mu = coeff[0];
+                        for lag in 0..lags {
+                            mu += dot(
+                                &coeff[1 + lag * d..][..d],
+                                &y[y.len() - (lag + 1) * d..][..d],
+                            )
+                        }
+                        means[i * d + r] = mu;
+                        for c in 0..d {
+                            covariance[r * d + c] += weight
+                                * (0..=r.min(c))
+                                    .map(|a| lower(r, a) * lower(c, a))
+                                    .sum::<f64>();
+                        }
+                    }
+                }
+            }
+        }
+        let mut mean = vec![0.; d];
+        for (row, &w) in means.chunks_exact(d).zip(&weights) {
+            for r in 0..d {
+                mean[r] += w * row[r]
+            }
+        }
+        for (row, &w) in means.chunks_exact(d).zip(&weights) {
+            for r in 0..d {
+                for c in 0..d {
+                    covariance[r * d + c] += w * (row[r] - mean[r]) * (row[c] - mean[c])
+                }
+            }
+        }
+        if !valid(&mean) || !valid(&covariance) {
+            return Err("nonfinite forecast");
+        }
+        Ok(Forecast {
+            probabilities,
+            mean,
+            covariance,
+        })
+    }
 }

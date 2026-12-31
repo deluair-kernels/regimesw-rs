@@ -23,3 +23,5 @@ pub fn lags(y: &[f64], p: usize, delay: usize) -> Result<(Vec<f64>, Vec<f64>, Ve
     }
     Ok((y[m..].to_vec(), x, q))
 }
+pub mod input;
+pub mod regression;

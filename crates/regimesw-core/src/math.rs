@@ -1,6 +1,12 @@
 use crate::Result;
 pub struct Rng(pub u64);
 impl Rng {
+    // Each Box-Muller draw consumes two successive SplitMix64 words.
+    pub fn skip_normals(&mut self, n: usize) {
+        self.0 = self
+            .0
+            .wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(2).wrapping_mul(n as u64))
+    }
     pub fn uniform(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
@@ -37,6 +43,14 @@ impl Qr {
         self.rss = 0.
     }
     pub fn add(&mut self, x: &[f64], y: f64, w: f64) {
+        self.rotate(x, y, w, |_, _, _| {})
+    }
+    /// Record the fixed-design rotations for replay on bootstrap responses.
+    pub fn record(&mut self, x: &[f64], rotations: &mut [[f64; 2]]) {
+        rotations.fill([1., 0.]);
+        self.rotate(x, 0., 1., |i, c, s| rotations[i] = [c, s])
+    }
+    fn rotate(&mut self, x: &[f64], y: f64, w: f64, mut save: impl FnMut(usize, f64, f64)) {
         let p = x.len();
         let s = w.sqrt();
         for (v, u) in self.row.iter_mut().zip(x) {
@@ -51,6 +65,7 @@ impl Qr {
             let a = r[i];
             let h = a.hypot(b);
             let (c, s) = (a / h, b / h);
+            save(i, c, s);
             r[i] = h;
             for (u, v) in r[i + 1..].iter_mut().zip(&mut self.row[i + 1..]) {
                 (*u, *v) = (c * *u + s * *v, c * *v - s * *u)

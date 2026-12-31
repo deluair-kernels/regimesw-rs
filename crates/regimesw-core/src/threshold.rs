@@ -36,11 +36,16 @@ fn check(y: &[f64], x: &[f64], q: &[f64]) -> Result<usize> {
 }
 /// Homoskedastic sup-LM with fixed-design Gaussian null bootstrap.
 pub fn tar(y: &[f64], x: &[f64], q: &[f64], min: usize, reps: usize, seed: u64) -> Result<Tar> {
-    let p = check(y, x, q)?;
+    check(y, x, q)?;
     let n = y.len();
+    let basis = crate::regression::Basis::new(x, n)?;
+    let design = basis.u.transpose();
+    let x = design.as_slice();
+    let p = basis.u.ncols();
     if min <= p || min > n / 2 {
         return Err("invalid trim");
     }
+    let tolerance = dot(y, y) * (n as f64 * f64::EPSILON).powi(2);
     let mut order: Vec<_> = (0..n).collect();
     order.sort_unstable_by(|&i, &j| q[i].total_cmp(&q[j]));
     let row = |i: usize| &x[i * p..][..p];
@@ -75,30 +80,31 @@ pub fn tar(y: &[f64], x: &[f64], q: &[f64], min: usize, reps: usize, seed: u64) 
     };
     let (j, sup_lm) = scan(y, &mut costs)?;
     let rss = costs[j];
-    if rss <= 0. {
+    if rss <= tolerance {
         return Err("perfect threshold fit");
     }
     let lr = (min..=n - min)
         .filter(|&i| q[order[i - 1]] < q[order[i]] && costs[i].is_finite())
         .map(|i| (q[order[i - 1]], n as f64 * (costs[i] - rss) / rss))
         .collect();
-    let mut rng = Rng(seed);
-    let mut v = vec![0.; n];
-    let mut hits = 1;
-    for _ in 0..reps {
-        for a in &mut v {
-            *a = rng.normal()
-        }
-        if scan(&v, &mut costs)?.1 >= sup_lm {
-            hits += 1
-        }
-    }
+    let bootstrap_p = if reps == 0 {
+        None
+    } else {
+        // A split is admissible independently of the simulated response.
+        let admissible: Vec<_> = (0..n)
+            .map(|i| {
+                i >= min && i <= n - min && q[order[i - 1]] < q[order[i]] && costs[i].is_finite()
+            })
+            .collect();
+        let hits = bootstrap(x, &order, &admissible, reps, seed, sup_lm)?;
+        Some((1. + hits as f64) / (1. + reps as f64))
+    };
     let fit = |ids: &[usize]| {
         let mut qr = Qr::new(p);
         for &i in ids {
             qr.add(row(i), y[i], 1.)
         }
-        qr.solve()
+        qr.solve().map(|b| basis.expand(&b))
     };
     Ok(Tar {
         cut: q[order[j - 1]],
@@ -106,8 +112,91 @@ pub fn tar(y: &[f64], x: &[f64], q: &[f64], min: usize, reps: usize, seed: u64) 
         high: fit(&order[j..])?,
         rss,
         sup_lm,
-        bootstrap_p: (reps > 0).then_some(hits as f64 / (reps as f64 + 1.)),
+        bootstrap_p,
         lr,
+    })
+}
+
+fn replay(rotations: &[[f64; 2]], rhs: &mut [f64], mut value: f64) -> f64 {
+    for (&[c, s], a) in rotations.iter().zip(rhs) {
+        (*a, value) = (c * *a + s * value, c * value - s * *a)
+    }
+    value * value
+}
+
+/// The two triangular factors depend only on X and threshold ordering.
+/// Cache rotations once, then each replicate takes O(Tp) work.
+fn bootstrap(
+    x: &[f64],
+    order: &[usize],
+    admissible: &[bool],
+    reps: usize,
+    seed: u64,
+    observed: f64,
+) -> Result<usize> {
+    let n = order.len();
+    let p = x.len() / n;
+    if x.len() > 16_000_000 {
+        return Err("bootstrap workspace too large");
+    }
+    let mut left = vec![[0.; 2]; x.len()];
+    let mut right = left.clone();
+    let mut qr = Qr::new(p);
+    for (j, &i) in order.iter().enumerate() {
+        qr.record(&x[i * p..][..p], &mut left[j * p..][..p])
+    }
+    qr.reset();
+    for (j, &i) in order.iter().enumerate().rev() {
+        qr.record(&x[i * p..][..p], &mut right[j * p..][..p])
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(reps.div_ceil(32));
+    let block = reps.div_ceil(workers);
+    let count = |start: usize| {
+        let mut rng = Rng(seed);
+        rng.skip_normals(start.wrapping_mul(n));
+        let mut v = vec![0.; n];
+        let mut costs = vec![0.; n];
+        let mut rhs = vec![0.; p];
+        let mut hits = 0;
+        for _ in start..reps.min(start.saturating_add(block)) {
+            for a in &mut v {
+                *a = rng.normal()
+            }
+            rhs.fill(0.);
+            let mut null = 0.;
+            for (j, &i) in order.iter().enumerate() {
+                costs[j] = null;
+                null += replay(&left[j * p..][..p], &mut rhs, v[i]);
+            }
+            rhs.fill(0.);
+            let mut suffix = 0.;
+            let mut best = f64::INFINITY;
+            for (j, &i) in order.iter().enumerate().rev() {
+                suffix += replay(&right[j * p..][..p], &mut rhs, v[i]);
+                if admissible[j] {
+                    best = best.min(costs[j] + suffix)
+                }
+            }
+            if n as f64 * (1. - best / null).max(0.) >= observed {
+                hits += 1
+            }
+        }
+        hits
+    };
+    if workers == 1 {
+        return Ok(count(0));
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..reps)
+            .step_by(block)
+            .map(|start| scope.spawn(move || count(start)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "bootstrap worker failed"))
+            .sum()
     })
 }
 pub fn setar(y: &[f64], p: usize, d: usize, min: usize, reps: usize, seed: u64) -> Result<Tar> {
@@ -157,7 +246,11 @@ fn normalize(q: &[f64]) -> Result<(f64, f64)> {
 }
 /// Concentrated NLS with a grid of starting values and BFGS.
 pub fn star(y: &[f64], x: &[f64], q: &[f64], kind: Transition) -> Result<Star> {
-    let p = check(y, x, q)?;
+    check(y, x, q)?;
+    let basis = crate::regression::Basis::new(x, y.len())?;
+    let design = basis.u.transpose();
+    let x = design.as_slice();
+    let p = basis.u.ncols();
     if y.len() <= 2 * p + 2 {
         return Err("too few observations");
     }
@@ -211,8 +304,8 @@ pub fn star(y: &[f64], x: &[f64], q: &[f64], kind: Transition) -> Result<Star> {
         kind,
         gamma: best.0[0].exp() / scale,
         center: m + s * best.0[1],
-        base,
-        change,
+        base: basis.expand(&base),
+        change: basis.expand(&change),
         rss: best.1,
     })
 }
@@ -263,4 +356,49 @@ pub fn terasvirta(y: &[f64], x: &[f64], q: &[f64]) -> Result<Linearity> {
             Transition::Logistic
         },
     })
+}
+
+impl Tar {
+    /// Regression covariance conditional on the selected split. The first
+    /// block contains low coefficients, the second contains high coefficients.
+    pub fn conditional_fit(
+        &self,
+        y: &[f64],
+        x: &[f64],
+        q: &[f64],
+        cov: crate::regression::Covariance<'_>,
+    ) -> Result<crate::regression::Regression> {
+        let p = check(y, x, q)?;
+        if p != self.low.len() {
+            return Err("wrong number of predictors");
+        }
+        let mut design = vec![0.; 2 * x.len()];
+        for ((dest, row), &a) in design.chunks_exact_mut(2 * p).zip(x.chunks_exact(p)).zip(q) {
+            let start = if a <= self.cut { 0 } else { p };
+            dest[start..start + p].copy_from_slice(row);
+        }
+        crate::regression::fit(y, &design, cov)
+    }
+}
+impl Star {
+    /// Covariance conditional on the center and slope, in base/change order.
+    pub fn conditional_fit(
+        &self,
+        y: &[f64],
+        x: &[f64],
+        q: &[f64],
+        cov: crate::regression::Covariance<'_>,
+    ) -> Result<crate::regression::Regression> {
+        let p = check(y, x, q)?;
+        if p != self.base.len() {
+            return Err("wrong number of predictors");
+        }
+        let mut design = Vec::with_capacity(2 * x.len());
+        for (row, &a) in x.chunks_exact(p).zip(q) {
+            let w = self.kind.weight(a, self.center, self.gamma);
+            design.extend_from_slice(row);
+            design.extend(row.iter().map(|v| v * w));
+        }
+        crate::regression::fit(y, &design, cov)
+    }
 }
