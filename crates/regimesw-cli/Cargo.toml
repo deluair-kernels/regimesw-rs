@@ -1,0 +1,12 @@
+[package]
+name = "regimesw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nonlinear time series, regime switching and structural breaks"
+[dependencies]
+regimesw-core = {path="../regimesw-core"}
+[[bin]]
+name = "regimesw"
+path = "src/main.rs"

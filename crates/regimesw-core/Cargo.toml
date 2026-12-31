@@ -1,0 +1,9 @@
+[package]
+name = "regimesw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nonlinear time series, regime switching and structural breaks"
+[dependencies]
+statrs = { version = "0.18", default-features = false }
